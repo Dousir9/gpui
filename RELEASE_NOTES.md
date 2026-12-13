@@ -53,6 +53,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui_platform_ios: Native two-finger pinch gestures deliver incremental `PinchEvent`s.
+- gpui: Draw shared triangle lists with `TriangleMesh` and `Window::paint_triangle_mesh`, using native Metal coverage on macOS and iOS and tiled paths on other platforms. Inspect a path's unscaled outline with `Path::curves`.
 - gpui: `BackgroundExecutor::dedicated()` configures dedicated work directly. GPUI re-exports `DedicatedBuilder`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `BackgroundExecutor::utc_now()` returns wall-clock time from the same clock as `now()`, including in deterministic tests. Also available on `gpui::BackgroundExecutor`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `LocalExecutor::for_session` routes local tasks through an existing scheduler session without a custom dispatch callback. ([#475](https://github.com/zed-industries/gpui/pull/475))
@@ -68,6 +70,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_platform_ios: Recognize long presses after 400 ms and request the screen's maximum refresh rate while active.
 - gpui_scheduler: Zero-duration timers on `BackgroundExecutor` and `LocalExecutor` are immediately ready without registering a deadline. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `App` derives its background executor from `Platform::foreground_executor()` and no longer calls `Platform::background_executor()`. Backend authors can remove the deprecated override. Callers can use `platform.foreground_executor().background_executor()` instead. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: Use `foreground.background_executor()` instead of `BackgroundExecutor::new(dispatcher)` to share the foreground scheduler. For dedicated work use `foreground.background_executor().dedicated()` instead of `foreground.scheduler_executor().dedicated()`. The old methods are deprecated. ([#475](https://github.com/zed-industries/gpui/pull/475))

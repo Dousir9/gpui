@@ -1372,3 +1372,59 @@ bool has_border(Edges_ScaledPixels border_widths) {
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
 }
+
+// One coverage mask per mesh. The entire mesh writes 1 per covered sample,
+// including where several triangles overlap. Apply the paint only on resolve.
+struct MeshMaskVertex {
+  float4 position [[position]];
+  float clip [[clip_distance]] [4];
+};
+
+vertex MeshMaskVertex mesh_mask_vertex(
+    uint id [[vertex_id]],
+    device const packed_float2 *vertices [[buffer(0)]],
+    constant float4 *params [[buffer(1)]]) {
+  // xy = target-to-atlas offset, z = device scale. params[1] is the clip
+  // in device pixels, params[2].xy the atlas dimensions.
+  float2 xy = float2(vertices[id]) * params[0].z;
+  float2 dest = (xy + params[0].xy) / params[2].xy;
+  MeshMaskVertex out;
+  out.position = float4(dest * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+  out.clip[0] = xy.x - params[1].x;
+  out.clip[1] = xy.y - params[1].y;
+  out.clip[2] = params[1].z - xy.x;
+  out.clip[3] = params[1].w - xy.y;
+  return out;
+}
+
+fragment float mesh_mask_fragment() { return 1.0; }
+
+struct MeshFillVertex {
+  float4 position [[position]];
+  float2 offset [[flat]];
+  uint paint_id [[flat]];
+  PreparedBackground background;
+};
+
+vertex MeshFillVertex mesh_fill_vertex(
+    uint id [[vertex_id]], uint paint_id [[instance_id]],
+    constant float4 *rect [[buffer(2)]],
+    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
+    constant Size_DevicePixels *viewport [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 pos = float2((id & 1u) ? rect[0].z : rect[0].x,
+                      (id & 2u) ? rect[0].w : rect[0].y);
+  return MeshFillVertex{to_device_position_impl(pos, viewport), rect[1].xy,
+                        paint_id, prepare_background(paints[paint_id].color)};
+}
+
+fragment float4 mesh_fill_fragment(
+    MeshFillVertex in [[stage_in]],
+    texture2d<float, access::read> mask [[texture(0)]],
+    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
+  float coverage = mask.read(uint2(in.position.xy + in.offset)).r;
+  if (coverage == 0.0) { return float4(0.0); }
+  PathPaint paint = paints[in.paint_id];
+  float4 color = background_color(in.background, paint.color,
+                                  paint.bounds, in.position.xy);
+  return float4(color.rgb, color.a * coverage);
+}

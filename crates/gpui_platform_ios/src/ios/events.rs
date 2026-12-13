@@ -3,14 +3,14 @@
 use std::time::Duration;
 
 use gpui::{
-    BackGestureEvent, BackGesturePhase, Instant, Modifiers, Pixels, Point, ScrollDelta,
+    BackGestureEvent, BackGesturePhase, Instant, Modifiers, PinchEvent, Pixels, Point, ScrollDelta,
     ScrollEvent, ScrollSource, TouchId, TouchPhase, px,
 };
 use objc2_core_foundation::CGPoint;
 use objc2_foundation::NSProcessInfo;
 use objc2_ui_kit::{
-    UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
-    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
+    UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIPinchGestureRecognizer,
+    UIRectEdge, UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
 };
 
 /// A release faster than this, in points per second toward going back, commits
@@ -81,6 +81,40 @@ pub(super) fn touch_id(touch: &UITouch) -> TouchId {
     TouchId(touch as *const UITouch as usize as u64)
 }
 
+fn gesture_phase(state: UIGestureRecognizerState) -> Option<TouchPhase> {
+    Some(match state {
+        UIGestureRecognizerState::Began => TouchPhase::Started,
+        UIGestureRecognizerState::Changed => TouchPhase::Moved,
+        UIGestureRecognizerState::Ended => TouchPhase::Ended,
+        UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => {
+            TouchPhase::Cancelled
+        }
+        _ => return None,
+    })
+}
+
+pub(super) fn pinch_event(
+    recognizer: &UIPinchGestureRecognizer,
+    view: &UIView,
+) -> Option<PinchEvent> {
+    let phase = gesture_phase(recognizer.state())?;
+    let location = recognizer.locationInView(Some(view));
+    // UIKit reports a cumulative scale, GPUI listeners consume increments.
+    let delta = if matches!(phase, TouchPhase::Started | TouchPhase::Moved) {
+        let scale = recognizer.scale();
+        recognizer.setScale(1.);
+        (scale as f32 - 1.).clamp(-0.95, 4.)
+    } else {
+        0.
+    };
+    Some(PinchEvent {
+        position: Point::new(px(location.x as f32), px(location.y as f32)),
+        delta,
+        modifiers: modifiers(recognizer.modifierFlags()),
+        phase,
+    })
+}
+
 /// Converts one step of a trackpad or mouse-wheel scroll gesture.
 ///
 /// The recognizer's translation is reset after each step, so every event carries
@@ -91,15 +125,7 @@ pub(super) fn scroll_event(
     recognizer: &UIPanGestureRecognizer,
     view: &UIView,
 ) -> Option<ScrollEvent> {
-    let touch_phase = match recognizer.state() {
-        UIGestureRecognizerState::Began => TouchPhase::Started,
-        UIGestureRecognizerState::Changed => TouchPhase::Moved,
-        UIGestureRecognizerState::Ended => TouchPhase::Ended,
-        UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => {
-            TouchPhase::Cancelled
-        }
-        _ => return None,
-    };
+    let touch_phase = gesture_phase(recognizer.state())?;
     let translation = recognizer.translationInView(Some(view));
     recognizer.setTranslation_inView(CGPoint::ZERO, Some(view));
     let location = recognizer.locationInView(Some(view));

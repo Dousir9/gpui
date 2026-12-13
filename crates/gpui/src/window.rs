@@ -5679,6 +5679,24 @@ impl Window {
         }
     }
 
+    /// Draw a triangle union in the current layer, applying the element's
+    /// opacity, clip and device scale.
+    pub fn paint_triangle_mesh(
+        &mut self,
+        mesh: &crate::TriangleMesh,
+        color: impl Into<Background>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let color: Background = color.into();
+        let path = PaintedPath::from_mesh(
+            mesh,
+            self.scale_factor(),
+            self.content_mask(),
+            color.opacity(self.element_opacity()),
+        );
+        self.next_frame.scene.insert_primitive(path);
+    }
+
     /// Paint the given `Path` into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

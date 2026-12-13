@@ -40,10 +40,10 @@ use objc2_ui_kit::{
 };
 use objc2_ui_kit::{
     UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
-    UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
-    UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
-    UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
+    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRectCorner,
+    UIRectEdge, UIScreen, UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch,
+    UITraitCollection, UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle,
+    UIView, UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, UiKitDisplayHandle, UiKitWindowHandle};
@@ -185,6 +185,17 @@ define_class!(
         #[unsafe(method(touchesCancelled:withEvent:))]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
             self.handle_touches(touches, event);
+        }
+
+        #[unsafe(method(handlePinch:))]
+        fn handle_pinch(&self, recognizer: &UIPinchGestureRecognizer) {
+            self.ivars().with_window(|window| {
+                if let Some(event) = pinch_event(recognizer, &window.view) {
+                    window.mouse_position.set(event.position);
+                    window.modifiers.set(event.modifiers);
+                    window.input_callback.with(|callback| callback(PlatformInput::Pinch(event)));
+                }
+            });
         }
 
         #[unsafe(method(handleScroll:))]
@@ -374,6 +385,18 @@ impl IosWindow {
         scroll_recognizer.setAllowedTouchTypes(&NSArray::new());
         scroll_recognizer.setCancelsTouchesInView(false);
         view.addGestureRecognizer(&scroll_recognizer);
+
+        // Once a pinch begins UIKit cancels the underlying touches, ending
+        // any in-flight pan, drag or long press in GPUI's recognizer.
+        // SAFETY: MetalView implements handlePinch: and owns the recognizer.
+        let pinch = unsafe {
+            UIPinchGestureRecognizer::initWithTarget_action(
+                UIPinchGestureRecognizer::alloc(main_thread),
+                Some(&*view),
+                Some(sel!(handlePinch:)),
+            )
+        };
+        view.addGestureRecognizer(&pinch);
 
         // The leading-edge swipe is iOS's back gesture. The delegate lets it
         // begin only when an element claims it; it then cancels the touches it

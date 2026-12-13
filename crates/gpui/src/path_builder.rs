@@ -390,7 +390,42 @@ pub struct Path {
     even_odd: bool,
 }
 
+impl crate::TriangleMesh {
+    pub(crate) fn bin(&self, scale: f32) -> PathTiles {
+        // Nearby triangles in strips share edges. Removing exact opposite
+        // pairs leaves nonzero winding unchanged and keeps internal diagonals
+        // out of the tiler. A bounded search is linear even on unindexed soup.
+        let mut edges = Vec::with_capacity(self.vertices().len() / 3);
+        for &[a, b, c] in self.vertices().as_chunks::<3>().0 {
+            let [a, b, c] = [a, b, c].map(|p| p.map(|v| v.0));
+            let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if cross == 0.0 {
+                continue;
+            }
+            // Normalize winding so oppositely wound triangles also form a union.
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (p, q) = if cross < 0.0 { (q, p) } else { (p, q) };
+                if let Some(offset) = edges.iter().rev().take(8).position(|e| *e == (q, p)) {
+                    edges.remove(edges.len() - 1 - offset);
+                } else {
+                    edges.push((p, q));
+                }
+            }
+        }
+        let curves: Vec<_> = edges
+            .into_iter()
+            .map(|(a, b)| PathCurve::line(a, b))
+            .collect();
+        crate::path_winding::bin(&curves, false, scale)
+    }
+}
+
 impl Path {
+    /// The closed outline in logical pixels, before device-scale tiling.
+    pub fn curves(&self) -> &[PathCurve] {
+        &self.curves
+    }
+
     pub(crate) fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
         Self {
             curves: curves.into(),

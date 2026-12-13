@@ -11,7 +11,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    cell::OnceCell, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -1353,12 +1354,61 @@ pub struct PathTile {
     pub curves_bottom_right: Point<f32>,
 }
 
+/// A solid triangle list in logical window coordinates. One mesh is painted
+/// as a union, so overlapping joins do not compound the fill's opacity.
+/// Each consecutive triple of points is one triangle; either winding is valid.
+#[derive(Clone, Debug)]
+pub struct TriangleMesh {
+    points: Rc<Vec<Point<Pixels>>>,
+    bounds: Bounds<Pixels>,
+}
+
+impl TriangleMesh {
+    /// Takes ownership of the point buffer. Rejects empty, incomplete, non-finite
+    /// or out-of-range lists instead of publishing invalid scene bounds.
+    pub fn new(points: Vec<Point<Pixels>>) -> Option<Self> {
+        if points.is_empty() || !points.len().is_multiple_of(3) {
+            return None;
+        }
+        let mut min = points[0].map(|v| v.0);
+        let mut max = min;
+        for p in &points {
+            let p = p.map(|v| v.0);
+            // 2^24 is the last integer before f32 loses whole-pixel precision.
+            if !(p.x.abs() <= 16_777_216. && p.y.abs() <= 16_777_216.) {
+                return None;
+            }
+            min = min.min(&p);
+            max = max.max(&p);
+        }
+        let bounds = Bounds::from_corners(min.map(Pixels), max.map(Pixels));
+        Some(Self {
+            points: Rc::new(points),
+            bounds,
+        })
+    }
+
+    /// Positions shared by all scene records for this mesh.
+    pub fn vertices(&self) -> &[Point<Pixels>] {
+        &self.points
+    }
+
+    /// Return the shared allocation. Recycle it with `Rc::try_unwrap` once
+    /// the last scene that references these vertices has been retired.
+    pub fn into_vertices(self) -> Rc<Vec<Point<Pixels>>> {
+        self.points
+    }
+}
+
 #[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
-    tiles: Rc<PathTiles>,
+    // A scene and all its replays share one lazy fallback. Native backends
+    // need no tiles unless they run out of mask storage.
+    tiles: Rc<OnceCell<PathTiles>>,
+    mesh: Option<(TriangleMesh, f32)>,
     paint: PathPaint,
 }
 
@@ -1384,13 +1434,63 @@ impl PaintedPath {
         Self {
             order: 0,
             bounds: tiles.painted_bounds(),
-            tiles: Rc::new(tiles),
+            tiles: Rc::new(OnceCell::from(tiles)),
+            mesh: None,
             paint,
         }
     }
 
+    /// Paint a mesh with the same clipping, scale, and color as a path.
+    pub fn from_mesh(
+        mesh: &TriangleMesh,
+        scale_factor: f32,
+        content_mask: ContentMask<Pixels>,
+        color: Background,
+    ) -> Self {
+        assert!(scale_factor.is_finite() && scale_factor > 0. && scale_factor <= 1024.);
+        let bounds = mesh.bounds.scale(scale_factor);
+        Self {
+            order: 0,
+            bounds: bounds.dilate(ScaledPixels(1.)),
+            tiles: Rc::default(),
+            mesh: Some((mesh.clone(), scale_factor)),
+            paint: PathPaint {
+                bounds,
+                content_mask: content_mask.scale(scale_factor),
+                color,
+                even_odd: false.into(),
+                pad: 0,
+            },
+        }
+    }
+
+    /// Request the regular analytic path pipeline even on a native mesh renderer.
+    pub fn tiled(&self) -> Self {
+        self.path_tiles();
+        Self {
+            mesh: None,
+            ..self.clone()
+        }
+    }
+
+    /// Vertex data, display scale and style for a native renderer.
+    pub fn mesh(&self) -> Option<(&TriangleMesh, f32, &PathPaint)> {
+        self.mesh
+            .as_ref()
+            .map(|(mesh, scale)| (mesh, *scale, &self.paint))
+    }
+
+    fn path_tiles(&self) -> &PathTiles {
+        self.tiles.get_or_init(|| {
+            let (mesh, scale, paint) = self.mesh().expect("only meshes defer tiling");
+            let mut tiles = mesh.bin(scale);
+            tiles.retain_visible(paint.content_mask.bounds);
+            tiles
+        })
+    }
+
     pub fn tile_count(&self) -> usize {
-        self.tiles.tiles().len()
+        self.path_tiles().tiles().len()
     }
 
     pub fn append_to(
@@ -1402,8 +1502,9 @@ impl PaintedPath {
         let paint_index = paints.len() as u32;
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
-        curves.extend_from_slice(self.tiles.curves());
-        tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
+        let geometry = self.path_tiles();
+        curves.extend_from_slice(geometry.curves());
+        tiles.extend(geometry.tiles().iter().map(|tile| PathTile {
             paint: paint_index,
             curve_start: curve_start + tile.curve_start,
             ..*tile
@@ -1421,6 +1522,48 @@ impl From<PaintedPath> for Primitive {
 mod tests {
     use super::*;
     use crate::{point, size};
+
+    #[test]
+    fn triangle_mesh_checks_coordinates_and_shares_storage() {
+        let p = |x, y| point(Pixels(x), Pixels(y));
+        assert!(TriangleMesh::new(vec![]).is_none());
+        assert!(TriangleMesh::new(vec![p(0., 0.); 4]).is_none());
+        for bad in [f32::NAN, f32::INFINITY, -1e25] {
+            for invalid in [p(bad, 0.), p(0., bad)] {
+                assert!(TriangleMesh::new(vec![p(0., 0.), p(1., 1.), invalid]).is_none());
+            }
+        }
+        let vertices = vec![p(-2., 1.), p(0., 8.), p(7., -4.)];
+        let address = vertices.as_ptr();
+        let mesh = TriangleMesh::new(vertices).unwrap();
+        assert_eq!(mesh.bounds, Bounds::from_corners(p(-2., -4.), p(7., 8.)));
+        let shared = mesh.clone().into_vertices();
+        assert_eq!(shared.as_ptr(), address);
+        assert_eq!(Rc::strong_count(&shared), 2);
+        drop(mesh);
+        let recycled = Rc::try_unwrap(shared).unwrap();
+        assert_eq!(recycled.as_ptr(), address);
+    }
+
+    #[test]
+    fn triangle_mesh_supports_tile_only_renderers() {
+        let p = |x, y| point(Pixels(x), Pixels(y));
+        let (a, b, c, d) = (p(0., 0.), p(10., 0.), p(10., 10.), p(0., 10.));
+        let mesh = TriangleMesh::new(vec![a, b, c, a, c, d]).unwrap();
+        let clip = ContentMask {
+            bounds: Bounds::from_corners(a, c),
+        };
+        let path = PaintedPath::from_mesh(&mesh, 1., clip, crate::rgb(0xffffff).into());
+        let (mut paints, mut curves, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
+        let replay = path.clone();
+        assert!(replay.tiles.get().is_none());
+        path.append_to(&mut paints, &mut curves, &mut tiles);
+        assert!(replay.tiles.get().is_some());
+        assert!(!tiles.is_empty());
+        assert_eq!(path.tile_count(), tiles.len());
+        assert_eq!(paints.len(), 1);
+        assert_eq!(curves.len(), 4, "the shared diagonal must cancel");
+    }
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {

@@ -181,7 +181,27 @@ impl PlatformKeyboardLayout for IosKeyboardLayout {
     }
 }
 
+impl gpui::PlatformGestures for IosPlatformState {
+    fn native_recognizers(&self) -> gpui::GestureKinds {
+        gpui::GestureKinds {
+            pinch: true,
+            ..gpui::GestureKinds::NONE
+        }
+    }
+
+    fn tuning(&self) -> gpui::GestureTuning {
+        gpui::GestureTuning {
+            long_press_duration: std::time::Duration::from_millis(400),
+            ..Default::default()
+        }
+    }
+}
+
 impl Platform for IosPlatform {
+    fn gestures(&self) -> Option<Rc<dyn gpui::PlatformGestures>> {
+        Some(self.0.clone())
+    }
+
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
             os: gpui::OperatingSystem::Ios,

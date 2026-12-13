@@ -12,7 +12,7 @@ use objc2_foundation::{
     NSDictionary, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString,
     NSUserActivity, NSUserActivityTypeBrowsingWeb,
 };
-use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDelegate, UIApplicationLaunchOptionsKey, UIOpenURLContext, UIScene,
     UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIWindowScene,
@@ -329,9 +329,15 @@ define_class!(
             }
 
             application.stop_display_link();
+            let max_fps = scene.screen().maximumFramesPerSecond() as f32;
+            // SAFETY: SceneDelegate implements renderFrame: and the link is
+            // invalidated when this scene disconnects.
             let display_link = unsafe {
                 let display_link =
                     CADisplayLink::displayLinkWithTarget_selector(self, sel!(renderFrame:));
+                if objc2::available!(ios = 15.0) {
+                    display_link.setPreferredFrameRateRange(CAFrameRateRange::new(30., max_fps, max_fps));
+                }
                 display_link.setPaused(true);
                 display_link.addToRunLoop_forMode(
                     &NSRunLoop::mainRunLoop(),
@@ -362,6 +368,7 @@ define_class!(
         #[unsafe(method(sceneDidBecomeActive:))]
         fn did_become_active(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
+                platform.application.set_display_link_paused(false);
                 platform.application.notify_app_lifecycle(AppLifecyclePhase::Active);
             }
         }
@@ -369,6 +376,7 @@ define_class!(
         #[unsafe(method(sceneWillResignActive:))]
         fn will_resign_active(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
+                platform.application.set_display_link_paused(true);
                 platform.application.notify_app_lifecycle(AppLifecyclePhase::Inactive);
             }
         }

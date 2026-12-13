@@ -1,3 +1,5 @@
+#[path = "mesh_renderer.rs"]
+mod mesh_renderer;
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -7,6 +9,7 @@ use gpui::{
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
+use mesh_renderer::MeshRenderer;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
@@ -128,6 +131,7 @@ pub struct MetalRenderer {
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    meshes: MeshRenderer,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -275,6 +279,7 @@ impl MetalRenderer {
         // https://developer.apple.com/documentation/metal/mtlgpufamily
         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
 
+        let meshes = MeshRenderer::new(&device, &library, is_apple_gpu)?;
         let path_tiles_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -390,6 +395,7 @@ impl MetalRenderer {
             opaque,
             shows_native_views: false,
             command_queue,
+            meshes,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
@@ -523,7 +529,9 @@ impl MetalRenderer {
             &self.instance_buffer_pool,
             self.is_unified_memory,
         )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
+        self.meshes
+            .layout(&self.device, &scene.paths, viewport_size);
+        let instance_bindings = write_instances(scene, &self.meshes, &mut writer).with_context(|| {
             format!(
                 "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                 scene.paths.len(),
@@ -713,6 +721,10 @@ impl MetalRenderer {
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
+        // Finish MSAA coverage before opening the main pass. Its depth
+        // attachment may be memoryless and must never be interrupted.
+        self.meshes
+            .encode_masks(&command_buffer, &scene.paths, instance_bindings)?;
 
         let command_encoder = new_command_encoder_for_texture(
             &command_buffer,
@@ -774,16 +786,27 @@ impl MetalRenderer {
                     self.draw_quads(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
+                    // Flush ordinary tiles before each mesh so mixed paths
+                    // retain their exact layer order and quad depth.
+                    let mut start = path_tile_cursor;
+                    for i in range {
+                        if self.meshes.has_mask(i) {
+                            self.draw_path_tiles(
+                                start..path_tile_cursor,
+                                instance_bindings,
+                                &command_encoder,
+                            );
+                            self.meshes.draw(i, instance_bindings, &command_encoder);
+                            start = path_tile_cursor;
+                        } else {
+                            path_tile_cursor = instance_bindings.path_tile_ends[i];
+                        }
+                    }
                     self.draw_path_tiles(
-                        tiles_start..path_tile_cursor,
+                        start..path_tile_cursor,
                         instance_bindings,
                         &command_encoder,
-                    )
+                    );
                 }
                 PrimitiveBatch::Underlines(range) => {
                     self.draw_underlines(range, instance_bindings, &command_encoder)
@@ -1411,8 +1434,10 @@ struct InstanceBinding {
 struct InstanceBindings {
     quads: InstanceBinding,
     path_tiles: InstanceBinding,
+    path_tile_ends: Vec<usize>,
     path_curves: InstanceBinding,
     path_paints: InstanceBinding,
+    mesh_vertices: Vec<Option<InstanceBinding>>,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -1421,14 +1446,46 @@ struct InstanceBindings {
     native_views: InstanceBinding,
 }
 
-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+fn write_instances(
+    scene: &Scene,
+    meshes: &MeshRenderer,
+    writer: &mut InstanceBufferWriter,
+) -> Result<InstanceBindings> {
     let mut path_paints = Vec::with_capacity(scene.paths.len());
     let mut path_curves = Vec::new();
     let mut path_tiles = Vec::new();
-    for path in &scene.paths {
-        path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
+    let mut path_tile_ends = Vec::with_capacity(scene.paths.len());
+    let mut mesh_vertices = Vec::new();
+    let mut uploads = gpui_util::collections::FxHashMap::<_, InstanceBinding>::default();
+    for (i, path) in scene.paths.iter().enumerate() {
+        if let Some((mesh, _, paint)) = path.mesh()
+            && !meshes.needs_fallback(i)
+        {
+            // Keep a 1:1 paint index for native and clipped meshes as well.
+            path_paints.push(*paint);
+            if meshes.has_mask(i) {
+                // The scene retains the immutable slices until all uploads finish.
+                let vertices = mesh.vertices();
+                let key = vertices.as_ptr();
+                let binding = match uploads.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(writer.write(vertices)?).clone()
+                    }
+                };
+                if mesh_vertices.is_empty() {
+                    mesh_vertices.resize(scene.paths.len(), None);
+                }
+                mesh_vertices[i] = Some(binding);
+            }
+        } else {
+            path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
+        }
+        path_tile_ends.push(path_tiles.len());
     }
     Ok(InstanceBindings {
+        path_tile_ends,
+        mesh_vertices,
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,
@@ -1790,6 +1847,31 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn triangle_mesh_is_a_clipped_union_in_both_pipelines() -> Result<()> {
+        use gpui::{PlatformHeadlessRenderer as _, TriangleMesh, point, px, rgba};
+
+        let p = |x, y| point(px(x), px(y));
+        let (a, b, c) = (p(0., 0.), p(8., 0.), p(0., 8.));
+        let mesh = TriangleMesh::new(vec![a, b, c, c, b, a]).unwrap();
+        let clip = ContentMask {
+            bounds: Bounds::from_corners(p(1., 1.), p(6., 6.)),
+        };
+        let path = PaintedPath::from_mesh(&mesh, 2., clip, rgba(0xff000080).into());
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        for paint in [path.clone(), path.tiled()] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(paint);
+            scene.finish();
+            let image =
+                renderer.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
+            assert_eq!(image.get_pixel(1, 3).0[0], 0);
+            assert_eq!(image.get_pixel(3, 3).0[0], 128);
+            assert_eq!(image.get_pixel(10, 10).0[0], 0);
+        }
         Ok(())
     }
 
