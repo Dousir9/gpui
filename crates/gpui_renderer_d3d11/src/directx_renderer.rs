@@ -1,4 +1,7 @@
+mod mesh;
+
 use std::{
+    cell::OnceCell,
     ops::Range,
     slice,
     sync::{
@@ -16,7 +19,7 @@ use gpui::{
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
 };
 #[cfg(debug_assertions)]
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
@@ -36,13 +39,14 @@ use windows::{
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
                 D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
-                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
-                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
-                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+                ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+                ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView,
+                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -151,6 +155,7 @@ struct DirectXRenderPipelines {
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
+    meshes: OnceCell<Option<mesh::Renderer>>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -484,6 +489,7 @@ impl D3D11Renderer {
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        self.prepare_meshes(&scene.paths)?;
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
@@ -526,12 +532,7 @@ impl D3D11Renderer {
                     self.draw_quads(range.start, range.len())
                 }
                 PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    self.draw_path_batch(&scene.paths, range, &mut path_tile_cursor)
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
@@ -757,8 +758,15 @@ impl D3D11Renderer {
             let mut paints = Vec::with_capacity(scene.paths.len());
             let mut curves = Vec::new();
             let mut tiles = Vec::new();
-            for path in &scene.paths {
-                path.append_to(&mut paints, &mut curves, &mut tiles);
+            for (i, path) in scene.paths.iter().enumerate() {
+                if let Some((_, _, paint)) = path.mesh()
+                    && self.pipelines.skip_tiling(i)
+                {
+                    // Keep the paint indices aligned with the original scene.
+                    paints.push(*paint);
+                } else {
+                    path.append_to(&mut paints, &mut curves, &mut tiles);
+                }
             }
 
             self.pipelines.path_tile_pipeline.update_buffer(
@@ -853,7 +861,7 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
+    fn draw_paths(&self, tile_range: Range<usize>) -> Result<()> {
         if tile_range.is_empty() {
             return Ok(());
         }
@@ -1146,6 +1154,7 @@ impl DirectXRenderPipelines {
             path_tile_pipeline,
             path_curves,
             path_paints,
+            meshes: OnceCell::new(),
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,
@@ -1254,6 +1263,10 @@ impl<T> StructuredBuffer<T> {
         device_context: &ID3D11DeviceContext,
         data: &[T],
     ) -> Result<()> {
+        // A native-only frame has no path curves or tiles to upload.
+        if data.is_empty() {
+            return Ok(());
+        }
         self.ensure_capacity(device, data.len())?;
         update_buffer(device_context, &self.buffer, data)
     }
@@ -1701,7 +1714,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
+        state.context("creating blend state")
     }
 }
 
@@ -1719,7 +1732,7 @@ fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> 
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
+        state.context("creating opaque blend state")
     }
 }
 
@@ -1747,7 +1760,7 @@ fn create_depth_stencil_state(
     unsafe {
         let mut state = None;
         device.CreateDepthStencilState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
+        state.context("creating depth stencil state")
     }
 }
 
@@ -1777,7 +1790,7 @@ fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11Ver
     unsafe {
         let mut shader = None;
         device.CreateVertexShader(bytes, None, Some(&mut shader))?;
-        Ok(shader.unwrap())
+        shader.context("creating vertex shader")
     }
 }
 
@@ -1786,7 +1799,7 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
     unsafe {
         let mut shader = None;
         device.CreatePixelShader(bytes, None, Some(&mut shader))?;
-        Ok(shader.unwrap())
+        shader.context("creating pixel shader")
     }
 }
 
@@ -1827,7 +1840,7 @@ fn create_buffer(
     };
     let mut buffer = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
-    Ok(buffer.unwrap())
+    buffer.context("creating structured buffer")
 }
 
 #[inline]
@@ -1837,7 +1850,7 @@ fn create_buffer_view(
 ) -> Result<Option<ID3D11ShaderResourceView>> {
     let mut view = None;
     unsafe { device.CreateShaderResourceView(buffer, None, Some(&mut view)) }?;
-    Ok(view)
+    Ok(Some(view.context("creating buffer view")?))
 }
 
 #[inline]
@@ -1846,11 +1859,33 @@ fn update_buffer<T>(
     buffer: &ID3D11Buffer,
     data: &[T],
 ) -> Result<()> {
+    upload_slices(device_context, buffer, data.len(), [data])
+}
+
+/// Write a batch of immutable slices in one map without a CPU staging copy.
+#[inline]
+fn upload_slices<'a, T: 'a>(
+    context: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    mut remaining: usize,
+    slices: impl IntoIterator<Item = &'a [T]>,
+) -> Result<()> {
+    // SAFETY: Callers reserve at least `remaining` elements in this dynamic
+    // buffer. The input slices cannot alias the mapped GPU allocation.
     unsafe {
-        let mut dest = std::mem::zeroed();
-        device_context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut dest))?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), dest.pData as _, data.len());
-        device_context.Unmap(buffer, 0);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        let mut dst = mapped.pData.cast::<T>();
+        for src in slices {
+            if dst.is_null() || src.len() > remaining {
+                context.Unmap(buffer, 0);
+                anyhow::bail!("invalid mapped buffer or upload size");
+            }
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+            dst = dst.add(src.len());
+            remaining -= src.len();
+        }
+        context.Unmap(buffer, 0);
     }
     Ok(())
 }
@@ -1913,6 +1948,8 @@ pub(crate) mod shader_resources {
         Shadow,
         Underline,
         PathTile,
+        MeshMask,
+        MeshFill,
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
@@ -1942,6 +1979,10 @@ pub(crate) mod shader_resources {
             (ShaderModule::Underline, ShaderStage::Fragment) => compiled_shader!("underline_ps"),
             (ShaderModule::PathTile, ShaderStage::Vertex) => compiled_shader!("path_tile_vs"),
             (ShaderModule::PathTile, ShaderStage::Fragment) => compiled_shader!("path_tile_ps"),
+            (ShaderModule::MeshMask, ShaderStage::Vertex) => compiled_shader!("mesh_mask_vs"),
+            (ShaderModule::MeshMask, ShaderStage::Fragment) => compiled_shader!("mesh_mask_ps"),
+            (ShaderModule::MeshFill, ShaderStage::Vertex) => compiled_shader!("mesh_fill_vs"),
+            (ShaderModule::MeshFill, ShaderStage::Fragment) => compiled_shader!("mesh_fill_ps"),
             (ShaderModule::MonochromeSprite, ShaderStage::Vertex) => {
                 compiled_shader!("monochrome_sprite_vs")
             }

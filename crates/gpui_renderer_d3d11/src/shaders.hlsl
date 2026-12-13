@@ -1041,6 +1041,70 @@ StructuredBuffer<PathTile> path_tiles: register(t1);
 StructuredBuffer<PathCurve> path_curves: register(t2);
 StructuredBuffer<PathPaint> path_paints: register(t3);
 
+// Same layout as mesh::layout::Instance. Rasterize into a separate R8
+// rectangle for each path so overlapping triangles only count once.
+struct MeshInstance {
+    float2 top_left;
+    float2 bottom_right;
+    float2 clip_min;
+    float2 clip_max;
+    float2 offset;
+    float2 page_size;
+    float scale;
+    uint first;
+};
+
+StructuredBuffer<float2> mesh_vertices: register(t1);
+StructuredBuffer<MeshInstance> mesh_masks: register(t2);
+StructuredBuffer<MeshInstance> mesh_fills: register(t1);
+
+struct MeshMaskVertex {
+    float4 position: SV_Position;
+    float4 clip_distance: SV_ClipDistance;
+};
+
+MeshMaskVertex mesh_mask_vertex(uint id: SV_VertexID) {
+    MeshInstance m = mesh_masks[batch_start_index];
+    float2 xy = mesh_vertices[m.first + id] * m.scale;
+    float2 dest = (xy + m.offset) / m.page_size;
+    MeshMaskVertex output;
+    output.position = float4(dest * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+    output.clip_distance = float4(xy - m.clip_min, m.clip_max - xy);
+    return output;
+}
+
+float mesh_mask_fragment(): SV_Target {
+    return 1.0;
+}
+
+struct MeshFillVertex {
+    float4 position: SV_Position;
+    nointerpolation float2 offset: TEXCOORD0;
+    nointerpolation uint paint: TEXCOORD1;
+    PreparedBackground background;
+};
+
+MeshFillVertex mesh_fill_vertex(uint id: SV_VertexID, uint instance: SV_InstanceID) {
+    uint index = batch_start_index + instance;
+    MeshInstance m = mesh_fills[index];
+    float2 xy = float2((id & 1u) ? m.bottom_right.x : m.top_left.x,
+                       (id & 2u) ? m.bottom_right.y : m.top_left.y);
+    MeshFillVertex output;
+    output.position = to_device_position_impl(xy);
+    output.offset = m.offset;
+    output.paint = index;
+    output.background = prepare_background(path_paints[index].color);
+    return output;
+}
+
+float4 mesh_fill_fragment(MeshFillVertex input): SV_Target {
+    float coverage = t_sprite.Load(int3(input.position.xy + input.offset, 0)).r;
+    if (coverage == 0.0) return float4(0., 0., 0., 0.);
+    PathPaint paint = path_paints[input.paint];
+    float4 color = background_color(input.background, paint.color, paint.bounds, input.position.xy);
+    return float4(color.rgb, color.a * coverage);
+}
+
 struct PathTileFragmentInput {
     float4 position: SV_Position;
     nointerpolation uint tile_id: TEXCOORD0;

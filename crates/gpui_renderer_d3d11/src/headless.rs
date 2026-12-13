@@ -54,7 +54,7 @@ impl D3D11HeadlessRenderer {
 
 /// Fixed text rendering parameters, so output doesn't depend on the machine's
 /// ClearType settings. These match the wgpu renderer's defaults.
-fn headless_font_rendering_params() -> FontRenderingParams {
+pub(crate) fn headless_font_rendering_params() -> FontRenderingParams {
     FontRenderingParams {
         gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
         grayscale_enhanced_contrast: 1.0,

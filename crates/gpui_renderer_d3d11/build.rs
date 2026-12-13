@@ -5,11 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SHADER_MODULES: [&str; 8] = [
+const SHADER_MODULES: [&str; 10] = [
     "quad",
     "opaque_quad",
     "shadow",
     "path_tile",
+    "mesh_mask",
+    "mesh_fill",
     "underline",
     "monochrome_sprite",
     "subpixel_sprite",
